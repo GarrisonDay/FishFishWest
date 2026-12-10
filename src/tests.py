@@ -1,19 +1,37 @@
 
-import pyautogui
+import pyaudiowpatch as pyaudio
 import time
 
-print("Starting mouse test in 3 seconds...")
-time.sleep(3)
+audio = pyaudio.PyAudio()
 
-for i in range(5):
-    x = 500 + (i * 150)
-    y = 400 + (i * 100)
+try:
+    device = audio.get_device_info_by_index(27)
 
-    pyautogui.moveTo(x, y, duration=0.2)
+    print("Device information:")
+    print(device)
 
-    print(f"Requested: ({x}, {y})")
-    print(f"Actual: {pyautogui.position()}")
+    print("\nTrying to open device 27...")
 
-    time.sleep(1)
+    stream = audio.open(
+        format=pyaudio.paInt16,
+        channels=2,
+        rate=48000,
+        input=True,
+        input_device_index=27,
+        frames_per_buffer=1024
+    )
 
-print("Test finished.")
+    print("SUCCESS! Recording system audio for 5 seconds.")
+
+    for i in range(5):
+        stream.read(1024, exception_on_overflow=False)
+        print("Recording...")
+
+    stream.stop_stream()
+    stream.close()
+
+except Exception as error:
+    print("FAILED:", error)
+
+finally:
+    audio.terminate()
