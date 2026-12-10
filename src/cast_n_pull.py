@@ -88,7 +88,7 @@ def compare_audio(live_audio, bite_sounds):
     return scores
 
 
-def cast_n_pull():
+def cast_n_pull(stop_event=None):
     bite_sounds = load_sounds()
 
     print(f"Loaded {len(bite_sounds)} bite recordings.")
@@ -120,7 +120,7 @@ def cast_n_pull():
     )
 
     try:
-        while True:
+        while stop_event is None or not stop_event.is_set():
 
             # Capture the next 0.1 seconds of game audio
             data = stream.read(

@@ -1,203 +1,149 @@
+"""Find the fishing minigame circle anywhere on the screen and follow its center."""
+
+import time
 
 import cv2
 import mss
 import numpy as np
-import time
-from pathlib import Path
+import pyautogui
 
 
-# Folder containing fish images
-IMAGE_FOLDER = Path(__file__).resolve().parent.parent / "data" / "images"
-
-# Minimum similarity score
-MATCH_THRESHOLD = 0.90
-
-# How often to check the screen
-CHECK_INTERVAL = 0.1
+# These values scale with the screen height, so they work at 1280x720,
+# 1920x1080, and other common resolutions.
+MIN_RADIUS_RATIO = 0.045
+MAX_RADIUS_RATIO = 0.18
+MIN_DISTANCE_RATIO = 0.10
+CHECK_INTERVAL = 0.04
 
 
 def capture_screen(sct):
-    """Capture the primary monitor."""
+    """Capture the primary monitor and return its screen coordinates."""
 
-    screenshot = sct.grab(sct.monitors[1])
+    monitor = sct.monitors[1]
+    screenshot = np.array(sct.grab(monitor))
+    screen = cv2.cvtColor(screenshot, cv2.COLOR_BGRA2BGR)
 
-    screen = np.array(screenshot)
-    screen = cv2.cvtColor(screen, cv2.COLOR_BGRA2BGR)
-
-    return screen
-
-
-def load_fish_templates():
-    """Load fish images and create masks using their black backgrounds."""
-
-    templates = {}
-
-    for image_path in IMAGE_FOLDER.glob("*.png"):
-
-        image = cv2.imread(
-            str(image_path),
-            cv2.IMREAD_UNCHANGED
-        )
-
-        if image is None:
-            print(f"Could not load {image_path.name}")
-            continue
-
-        # Convert image to grayscale
-        gray = cv2.cvtColor(
-            image[:, :, :3],
-            cv2.COLOR_BGR2GRAY
-        )
-
-        # Create a mask that ignores the black background
-        mask = np.where(
-            gray > 200,
-            255,
-            0
-        ).astype(np.uint8)
-
-        # Find the fish boundaries
-        points = cv2.findNonZero(mask)
-
-        if points is None:
-            print(f"No fish found in {image_path.name}")
-            continue
-
-        # Crop around the fish
-        x, y, width, height = cv2.boundingRect(points)
-
-        template = gray[y:y + height, x:x + width]
-        mask = mask[y:y + height, x:x + width]
-
-        templates[image_path.name] = (template, mask)
-
-        print(
-            f"Loaded {image_path.name}: "
-            f"{image.shape[1]}x{image.shape[0]} "
-            f"-> {template.shape[1]}x{template.shape[0]}"
-        )
-
-    return templates
+    return screen, monitor["left"], monitor["top"]
 
 
-def detect_fish(screen, fish_templates):
-    """Find the strongest fish match across all templates."""
+def score_circle(gray, circle):
+    """Score a circle using its bright outer ring and white fish inside."""
 
-    screen_gray = cv2.cvtColor(
-        screen,
-        cv2.COLOR_BGR2GRAY
+    x, y, radius = circle
+    height, width = gray.shape
+
+    # Sample points around the ring. The game's circle has a bright outline.
+    angles = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    ring_values = []
+
+    for angle in angles:
+        px = int(round(x + np.cos(angle) * radius))
+        py = int(round(y + np.sin(angle) * radius))
+
+        if 0 <= px < width and 0 <= py < height:
+            ring_values.append(gray[py, px])
+
+    if not ring_values:
+        return 0.0
+
+    ring_score = np.mean(np.array(ring_values) > 145)
+
+    # The fish itself is bright and normally appears inside the circle.
+    inner_radius = int(radius * 0.55)
+    x1 = max(0, x - inner_radius)
+    x2 = min(width, x + inner_radius + 1)
+    y1 = max(0, y - inner_radius)
+    y2 = min(height, y + inner_radius + 1)
+
+    yy, xx = np.ogrid[y1:y2, x1:x2]
+    inside = (xx - x) ** 2 + (yy - y) ** 2 <= inner_radius ** 2
+    inner = gray[y1:y2, x1:x2]
+    white_inside = np.count_nonzero((inner > 190) & inside)
+    inside_area = max(1, np.count_nonzero(inside))
+    fish_score = min(1.0, white_inside / (inside_area * 0.025))
+
+    # Favor a clear bright ring and a bright fish in its center.
+    return float(ring_score * 0.65 + fish_score * 0.35)
+
+
+def find_circle_center(screen):
+    """Find the best circular fishing indicator anywhere on the screen."""
+
+    gray = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (9, 9), 2)
+
+    height, width = gray.shape
+    min_radius = max(20, int(height * MIN_RADIUS_RATIO))
+    max_radius = int(height * MAX_RADIUS_RATIO)
+    min_distance = max(40, int(height * MIN_DISTANCE_RATIO))
+
+    circles = cv2.HoughCircles(
+        blurred,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=min_distance,
+        param1=100,
+        param2=30,
+        minRadius=min_radius,
+        maxRadius=max_radius,
     )
 
-    best_match = None
-    best_score = 0
-    best_image = None
+    if circles is None:
+        return None, 0.0
 
-    screen_height, screen_width = screen_gray.shape
+    circles = np.round(circles[0]).astype(int)
+    best_circle = None
+    best_score = 0.0
 
-    for name, (template, mask) in fish_templates.items():
-
-        fish_height, fish_width = template.shape[:2]
-
-        # Skip templates larger than the screen
-        if fish_height > screen_height or fish_width > screen_width:
-            continue
-
-        # Match the fish while ignoring the black background
-        result = cv2.matchTemplate(
-            screen_gray,
-            template,
-            cv2.TM_SQDIFF_NORMED,
-            mask=mask
-        )
-
-        # Find the smallest difference
-        min_value, _, min_loc, _ = cv2.minMaxLoc(result)
-
-        # Convert difference into a similarity score
-        score = float(np.clip(1.0 - min_value, 0.0, 1.0))
+    for circle in circles:
+        score = score_circle(gray, circle)
 
         if score > best_score:
-
             best_score = score
-            best_image = name
+            best_circle = circle
 
-            fish_x = min_loc[0] + fish_width // 2
-            fish_y = min_loc[1] + fish_height // 2
+    # A real fishing indicator has a bright circular border and fish inside.
+    if best_circle is None or best_score < 0.30:
+        return None, best_score
 
-            best_match = (fish_x, fish_y)
-
-    # Reject weak matches
-    if best_score < MATCH_THRESHOLD:
-        return None, best_score, best_image
-
-    return best_match, best_score, best_image
+    return (int(best_circle[0]), int(best_circle[1])), best_score
 
 
-def main():
+def main(stop_event=None):
+    print("Starting fish-circle tracking...")
+    print("Searching the entire screen, including the top-left corner.")
+    print("Press Ctrl+C to stop.\n")
 
-    fish_templates = load_fish_templates()
-
-    if not fish_templates:
-        print("No fish images found!")
-        print(f"Check folder: {IMAGE_FOLDER}")
-        return
-
-    print(f"\nLoaded {len(fish_templates)} fish images.")
-    print("Starting detection...\n")
-
-    start_time = time.time()
-    highest_match = 0
+    pyautogui.PAUSE = 0
 
     with mss.MSS() as sct:
+        while stop_event is None or not stop_event.is_set():
+            frame_start = time.perf_counter()
 
-        while True:
+            screen, monitor_left, monitor_top = capture_screen(sct)
+            center, score = find_circle_center(screen)
 
-            screen = capture_screen(sct)
+            if center is not None:
+                target_x = monitor_left + center[0]
+                target_y = monitor_top + center[1]
 
-            match, match_value, best_image = detect_fish(
-                screen,
-                fish_templates
-            )
-
-            highest_match = max(highest_match, match_value)
-
-            if match is None:
+                # Move to the center of the circle, not to the fish artwork.
+                pyautogui.moveTo(target_x, target_y, duration=0)
 
                 print(
-                    f"Fish not detected | "
-                    f"Current score: {match_value:.3f} | "
-                    f"Best image: {best_image}"
+                    f"Circle: ({target_x}, {target_y}) | "
+                    f"Mouse: {pyautogui.position()} | Score: {score:.3f}"
                 )
-
             else:
+                print(f"Fishing circle not found | Best score: {score:.3f}")
 
-                fish_x, fish_y = match
-
-                print(
-                    f"Fish detected! "
-                    f"Position: ({fish_x}, {fish_y}) | "
-                    f"Score: {match_value:.3f} | "
-                    f"Image: {best_image}"
-                )
-
-            # Report highest score every five seconds
-            if time.time() - start_time >= 5:
-
-                print(
-                    f"\nHighest score in last 5 seconds: "
-                    f"{highest_match:.3f}\n"
-                )
-
-                highest_match = 0
-                start_time = time.time()
-
-            time.sleep(CHECK_INTERVAL)
+            remaining = CHECK_INTERVAL - (time.perf_counter() - frame_start)
+            if remaining > 0:
+                time.sleep(remaining)
 
 
 if __name__ == "__main__":
-
     try:
         main()
-
     except KeyboardInterrupt:
-        print("\nStopped fish detection.")
+        print("\nStopped fish tracking.")
