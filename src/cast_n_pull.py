@@ -95,7 +95,20 @@ def cast_n_pull(stop_event=None):
 
     # Find the PC's speaker loopback device
     audio = pyaudio.PyAudio()
-    loopback = audio.get_default_wasapi_loopback()
+
+    wasapi = audio.get_host_api_info_by_type(pyaudio.paWASAPI)
+
+    default_speakers = audio.get_device_info_by_index(
+        wasapi["defaultOutputDevice"]
+    )
+
+    # Find the loopback device for those speakers
+    loopback = audio.get_wasapi_loopback_analogue_by_dict(
+        default_speakers
+    )
+
+    print("Using default system audio:", loopback["name"])
+    print("Device index:", loopback["index"])
 
     print("Using:", loopback["name"])
     print("Listening for bite sounds...")

@@ -13,7 +13,7 @@ import pyautogui
 MIN_RADIUS_RATIO = 0.045
 MAX_RADIUS_RATIO = 0.18
 MIN_DISTANCE_RATIO = 0.10
-CHECK_INTERVAL = 0.04
+CHECK_INTERVAL = 0.02
 
 
 def capture_screen(sct):
