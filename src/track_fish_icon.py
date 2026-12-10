@@ -5,19 +5,30 @@ import numpy as np
 import time
 from pathlib import Path
 
+
+# Folder containing fish images
 IMAGE_FOLDER = Path(__file__).resolve().parent.parent / "data" / "images"
-MATCH_THRESHOLD = 0.70
+
+# Minimum similarity score
+MATCH_THRESHOLD = 0.90
+
+# How often to check the screen
 CHECK_INTERVAL = 0.1
 
+
 def capture_screen(sct):
-    #set to main monitor
+    """Capture the primary monitor."""
+
     screenshot = sct.grab(sct.monitors[1])
+
     screen = np.array(screenshot)
     screen = cv2.cvtColor(screen, cv2.COLOR_BGRA2BGR)
+
     return screen
 
+
 def load_fish_templates():
-    """Load fish images and crop transparent backgrounds."""
+    """Load fish images and create masks using their black backgrounds."""
 
     templates = {}
 
@@ -32,51 +43,41 @@ def load_fish_templates():
             print(f"Could not load {image_path.name}")
             continue
 
-        if image.ndim == 3 and image.shape[2] == 4:
+        # Convert image to grayscale
+        gray = cv2.cvtColor(
+            image[:, :, :3],
+            cv2.COLOR_BGR2GRAY
+        )
 
-            alpha = image[:, :, 3]
+        # Create a mask that ignores the black background
+        mask = np.where(
+            gray > 200,
+            255,
+            0
+        ).astype(np.uint8)
 
-            # Ignore nearly transparent pixels
-            mask = np.where(alpha > 128, 255, 0).astype(np.uint8)
+        # Find the fish boundaries
+        points = cv2.findNonZero(mask)
 
-            points = cv2.findNonZero(mask)
+        if points is None:
+            print(f"No fish found in {image_path.name}")
+            continue
 
-            if points is None:
-                print(f"No visible fish in {image_path.name}")
-                continue
+        # Crop around the fish
+        x, y, width, height = cv2.boundingRect(points)
 
-            # Find the fish boundaries
-            x, y, width, height = cv2.boundingRect(points)
-
-            # Crop the fish
-            cropped_image = image[y:y + height, x:x + width]
-
-            template = cv2.cvtColor(
-                cropped_image[:, :, :3],
-                cv2.COLOR_BGR2GRAY
-            )
-
-            mask = cropped_image[:, :, 3]
-            mask = np.where(mask > 128, 255, 0).astype(np.uint8)
-
-        else:
-
-            template = cv2.cvtColor(
-                image,
-                cv2.COLOR_BGR2GRAY
-            )
-
-            mask = None
+        template = gray[y:y + height, x:x + width]
+        mask = mask[y:y + height, x:x + width]
 
         templates[image_path.name] = (template, mask)
 
         print(
             f"Loaded {image_path.name}: "
-            f"{template.shape[1]}x{template.shape[0]}"
+            f"{image.shape[1]}x{image.shape[0]} "
+            f"-> {template.shape[1]}x{template.shape[0]}"
         )
 
     return templates
-
 
 
 def detect_fish(screen, fish_templates):
@@ -88,7 +89,7 @@ def detect_fish(screen, fish_templates):
     )
 
     best_match = None
-    best_score = -1
+    best_score = 0
     best_image = None
 
     screen_height, screen_width = screen_gray.shape
@@ -101,37 +102,31 @@ def detect_fish(screen, fish_templates):
         if fish_height > screen_height or fish_width > screen_width:
             continue
 
-        # Use masked matching for transparent PNGs
-        if mask is not None and np.count_nonzero(mask) > 0:
+        # Match the fish while ignoring the black background
+        result = cv2.matchTemplate(
+            screen_gray,
+            template,
+            cv2.TM_SQDIFF_NORMED,
+            mask=mask
+        )
 
-            result = cv2.matchTemplate(
-                screen_gray,
-                template,
-                cv2.TM_CCORR_NORMED,
-            )
+        # Find the smallest difference
+        min_value, _, min_loc, _ = cv2.minMaxLoc(result)
 
-        else:
+        # Convert difference into a similarity score
+        score = float(np.clip(1.0 - min_value, 0.0, 1.0))
 
-            result = cv2.matchTemplate(
-                screen_gray,
-                template,
-                cv2.TM_CCOEFF_NORMED
-            )
+        if score > best_score:
 
-        # Find the strongest match for this image
-        _, match_value, _, max_loc = cv2.minMaxLoc(result)
-
-        if match_value > best_score:
-
-            best_score = match_value
+            best_score = score
             best_image = name
 
-            fish_x = max_loc[0] + fish_width // 2
-            fish_y = max_loc[1] + fish_height // 2
+            fish_x = min_loc[0] + fish_width // 2
+            fish_y = min_loc[1] + fish_height // 2
 
             best_match = (fish_x, fish_y)
 
-    # Only accept sufficiently strong matches
+    # Reject weak matches
     if best_score < MATCH_THRESHOLD:
         return None, best_score, best_image
 
@@ -164,10 +159,8 @@ def main():
                 fish_templates
             )
 
-            # Track highest score during the five-second interval
             highest_match = max(highest_match, match_value)
 
-            # Print the current result
             if match is None:
 
                 print(
@@ -187,7 +180,7 @@ def main():
                     f"Image: {best_image}"
                 )
 
-            # Report the highest score every five seconds
+            # Report highest score every five seconds
             if time.time() - start_time >= 5:
 
                 print(
