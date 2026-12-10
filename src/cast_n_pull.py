@@ -1,4 +1,3 @@
-
 from pathlib import Path
 import time
 from math import gcd
@@ -14,11 +13,6 @@ from scipy.signal import correlate, resample_poly
 SOUND_FOLDER = Path(__file__).resolve().parent.parent / "data" / "sounds"
 
 SAMPLE_RATE = 44100
-LIVE_SAMPLE_RATE = 48000
-
-CHUNK_SIZE = 4800  # 0.1 seconds at 48,000 Hz
-
-RESAMPLED_CHUNK_SIZE = (CHUNK_SIZE * SAMPLE_RATE // LIVE_SAMPLE_RATE)
 
 THRESHOLD = 0.5
 CLICK_COOLDOWN = 1.0
@@ -93,46 +87,49 @@ def cast_n_pull(stop_event=None):
 
     print(f"Loaded {len(bite_sounds)} bite recordings.")
 
-    # Find the PC's speaker loopback device
+    # Find the computer's default system audio
     audio = pyaudio.PyAudio()
-
-    wasapi = audio.get_host_api_info_by_type(pyaudio.paWASAPI)
-
-    default_speakers = audio.get_device_info_by_index(
-        wasapi["defaultOutputDevice"]
-    )
-
-    # Find the loopback device for those speakers
-    loopback = audio.get_wasapi_loopback_analogue_by_dict(
-        default_speakers
-    )
-
-    print("Using default system audio:", loopback["name"])
-    print("Device index:", loopback["index"])
-
-    print("Using:", loopback["name"])
-    print("Listening for bite sounds...")
-
-    longest_sound = max(len(sound) for sound in bite_sounds.values())
-
-    buffer_size = longest_sound + RESAMPLED_CHUNK_SIZE
-
-    live_buffer = np.zeros(buffer_size, dtype=np.float32)
-
-    last_click_time = 0
-    highest_score = 0
-    start_time = time.time()
-
-    stream = audio.open(
-        format=pyaudio.paFloat32,
-        channels=loopback["maxInputChannels"],
-        rate=LIVE_SAMPLE_RATE,
-        input=True,
-        input_device_index=loopback["index"],
-        frames_per_buffer=CHUNK_SIZE
-    )
+    stream = None
 
     try:
+        loopback = audio.get_default_wasapi_loopback()
+
+        LIVE_SAMPLE_RATE = int(loopback["defaultSampleRate"])
+        CHANNELS = loopback["maxInputChannels"]
+
+        CHUNK_SIZE = LIVE_SAMPLE_RATE // 10
+
+        RESAMPLED_CHUNK_SIZE = (
+            CHUNK_SIZE * SAMPLE_RATE // LIVE_SAMPLE_RATE
+        )
+
+        print("Using default system audio:", loopback["name"])
+        print("Sample rate:", LIVE_SAMPLE_RATE)
+        print("Channels:", CHANNELS)
+        print("Listening for bite sounds...")
+
+        longest_sound = max(
+            len(sound) for sound in bite_sounds.values()
+        )
+
+        buffer_size = longest_sound + RESAMPLED_CHUNK_SIZE
+
+        live_buffer = np.zeros(buffer_size, dtype=np.float32)
+
+        last_click_time = 0
+        highest_score = 0
+        start_time = time.time()
+
+        # Open the system audio stream
+        stream = audio.open(
+            format=pyaudio.paFloat32,
+            channels=CHANNELS,
+            rate=LIVE_SAMPLE_RATE,
+            input=True,
+            input_device_index=loopback["index"],
+            frames_per_buffer=CHUNK_SIZE
+        )
+
         while stop_event is None or not stop_event.is_set():
 
             # Capture the next 0.1 seconds of game audio
@@ -143,11 +140,11 @@ def cast_n_pull(stop_event=None):
 
             samples = np.frombuffer(data, dtype=np.float32)
 
-            # Convert stereo live audio to mono
-            if loopback["maxInputChannels"] == 2:
-                samples = samples.reshape(-1, 2).mean(axis=1)
+            # Convert live audio to mono
+            if CHANNELS > 1:
+                samples = samples.reshape(-1, CHANNELS).mean(axis=1)
 
-            # Convert live audio from 48,000 Hz to 44,100 Hz
+            # Convert live audio to 44,100 Hz
             common = gcd(LIVE_SAMPLE_RATE, SAMPLE_RATE)
 
             samples = resample_poly(
@@ -177,7 +174,10 @@ def cast_n_pull(stop_event=None):
             highest_score = max(highest_score, best_score)
 
             # Detect a bite and click
-            if (best_score > THRESHOLD and time.time() - last_click_time >= CLICK_COOLDOWN):
+            if (
+                best_score > THRESHOLD
+                and time.time() - last_click_time >= CLICK_COOLDOWN
+            ):
                 print(f"\nBITE DETECTED! {best_match}: {best_score:.3f}")
                 pyautogui.click(button="left")
                 last_click_time = time.time()
@@ -196,8 +196,10 @@ def cast_n_pull(stop_event=None):
         print("\nStopped listening.")
 
     finally:
-        stream.stop_stream()
-        stream.close()
+        if stream is not None:
+            stream.stop_stream()
+            stream.close()
+
         audio.terminate()
 
 
